@@ -19,7 +19,7 @@ impl Station {
             let open = self.menu == Some(Menu::Route(s.uuid.clone()));
             let uuid = s.uuid.clone();
             let menu = open.then(|| menu_list("route-menu", self.route_choices(route.as_ref(), cx), cx));
-            let detail = if s.here { format!("{}, the controls are on it", s.size) } else { s.size.clone() };
+            let detail = if s.here { format!("{}, controls", s.size) } else { s.size.clone() };
             let selector = format!("display {i}");
             div()
                 .w(px(340.))
@@ -44,7 +44,7 @@ impl Station {
                         .overflow_hidden()
                         .child(match (&picture, &route) {
                             (Some(p), _) => img(p.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-                            (None, Some(_)) => div().text_xs().text_color(Theme::text_placeholder()).child(if missing { "Source not found" } else { "Waiting for a picture" }).into_any_element(),
+                            (None, Some(_)) => div().text_xs().text_color(Theme::text_placeholder()).child(if missing { "Not found" } else { "No picture" }).into_any_element(),
                             (None, None) => icon(Icon::Display, px(28.), Theme::border()).into_any_element(),
                         }),
                 )
@@ -66,7 +66,7 @@ impl Station {
                         )
                         .children(menu),
                 )
-                .when(missing, |el| el.child(div().text_xs().text_color(Theme::warning()).child("Not found now; shown again when it is back")))
+                .when(missing, |el| el.child(div().text_xs().text_color(Theme::warning()).child("Not found")))
         });
         div()
             .id("displays")

@@ -47,8 +47,7 @@ impl Station {
                     .text_sm()
                     .text_color(Theme::text_placeholder())
                     .child(icon(Icon::Remote, px(24.), Theme::text_placeholder()))
-                    .child(div().text_center().child("Looking for sources"))
-                    .child(div().text_xs().text_center().child("OMT senders on the network and Syphon or Spout apps on this computer appear here."))
+                    .child(div().text_center().child("No sources"))
                     .into_any_element()
             } else {
                 div().id("sources").flex_1().overflow_y_scroll().children(rows).into_any_element()

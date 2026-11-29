@@ -161,6 +161,27 @@ pub struct Live {
     syphon: airsplice_syphon::Directory,
 }
 
+/// Syphon servers' labels and UUIDs. Servers that describe themselves
+/// alike (two copies of an app) are numbered, so neither hides the other.
+#[cfg(target_os = "macos")]
+fn syphon_labels(dir: &airsplice_syphon::Directory) -> Vec<(String, String)> {
+    let mut servers = dir.servers();
+    servers.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    number_alike(servers.into_iter().map(|d| (d.label(), d.uuid)).collect())
+}
+
+/// Number the second and later entries with the same label: "Name 2".
+pub fn number_alike(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    entries
+        .into_iter()
+        .map(|(label, key)| {
+            let n = seen.entry(label.clone()).and_modify(|n| *n += 1).or_insert(1);
+            (if *n == 1 { label } else { format!("{label} {n}") }, key)
+        })
+        .collect()
+}
+
 impl Catalog {
     /// Start looking for sources.
     pub fn start() -> Catalog {
@@ -182,7 +203,7 @@ impl Catalog {
                     out.extend(d.sources().into_iter().map(|s| Listing { id: SourceId::new(Kind::Omt, &s.name), kind: Kind::Omt, label: s.name }));
                 }
                 #[cfg(target_os = "macos")]
-                out.extend(live.syphon.servers().into_iter().map(|d| Listing { id: SourceId::new(Kind::Syphon, &d.label()), kind: Kind::Syphon, label: d.label() }));
+                out.extend(syphon_labels(&live.syphon).into_iter().map(|(label, _)| Listing { id: SourceId::new(Kind::Syphon, &label), kind: Kind::Syphon, label }));
                 #[cfg(target_os = "windows")]
                 out.extend(airsplice_spout::senders().into_iter().map(|n| Listing { id: SourceId::new(Kind::Spout, &n), kind: Kind::Spout, label: n }));
                 out
@@ -204,8 +225,8 @@ impl Catalog {
                 }
                 #[cfg(target_os = "macos")]
                 Kind::Syphon => {
-                    let server = live.syphon.servers().into_iter().find(|d| d.label() == id.name())?;
-                    syphon::open(&server.uuid)
+                    let (_, uuid) = syphon_labels(&live.syphon).into_iter().find(|(label, _)| label == id.name())?;
+                    syphon::open(&uuid)
                 }
                 #[cfg(target_os = "windows")]
                 Kind::Spout => spout::open(id.name()),
@@ -227,6 +248,15 @@ mod tests {
         assert_eq!((id.kind(), id.name()), (Some(Kind::Omt), "MAC (AirSplice Player)"));
         assert_eq!(SourceId("syphon:OBS - Main: Out".into()).name(), "OBS - Main: Out", "colons in names are kept");
         assert_eq!(SourceId("ndi:x".into()).kind(), None);
+    }
+
+    #[test]
+    fn sources_that_describe_themselves_alike_are_numbered() {
+        let e = |l: &str, k: &str| (l.to_string(), k.to_string());
+        assert_eq!(
+            number_alike(vec![e("Resolume", "a"), e("Resolume", "b"), e("OBS", "c"), e("Resolume", "d")]),
+            vec![e("Resolume", "a"), e("Resolume 2", "b"), e("OBS", "c"), e("Resolume 3", "d")]
+        );
     }
 
     #[test]

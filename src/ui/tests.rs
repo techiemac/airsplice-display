@@ -60,7 +60,7 @@ fn a_display_shows_the_source_chosen_for_it(cx: &mut TestAppContext) {
 
     // Its picture arrives and goes to an output window on that display.
     let red = [0u8, 0, 255, 255].repeat(64 * 36);
-    tick_until(&view, vcx, "the picture", |s| s.image_for(&display).is_some(), || sender.picture(64, 36, 256, &red, 30.0, Instant::now()));
+    tick_until(&view, vcx, "the picture", |s| s.image_for(&display).is_some(), || sender.picture(airsplice_omt::Image::opaque(64, 36, &red), 30.0, Instant::now()));
     tick_until(&view, vcx, "the output window", |s| !s.outputs.is_empty(), || {});
     let output = view.read_with(vcx, |s, _| s.outputs[0].1);
     vcx.run_until_parked();
