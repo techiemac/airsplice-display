@@ -50,6 +50,12 @@ A change to the shared crates runs airsplice-player's gates too.
   sender on a test port as the source, picked for the test display; its
   picture reaching the output window; the route saved; the outputs switch;
   a source that is not found keeping its route.
+- NDI: the structures' layout and copying frames out, everywhere; and,
+  where NDI's runtime is installed, a round trip: NDI's own sender in the
+  test, found and received through `src/source/ndi.rs`. It skips
+  elsewhere. To run it on Linux, install the runtime (from NDI's Linux SDK)
+  and Avahi in the Docker container before `cargo test`. Nothing of NDI's
+  goes in the repository.
 - The protocols are tested in their crates in airsplice-player, including
   the Syphon client against the server (`crates/syphon/tests/protocol.rs`)
   and the OMT receiver against the sender.

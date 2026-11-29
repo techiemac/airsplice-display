@@ -178,8 +178,18 @@ fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: &Strea
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// An input with no device behind it, for other tests.
+    pub fn queue() -> Input {
+        Input(Arc::new(Mutex::new(Queue::new(48000))))
+    }
+
+    /// What has been queued on it so far.
+    pub fn queued(input: &Input) -> Vec<f32> {
+        input.0.lock().unwrap().buf.iter().copied().collect()
+    }
 
     #[test]
     fn sound_waits_for_a_little_then_plays_in_step() {

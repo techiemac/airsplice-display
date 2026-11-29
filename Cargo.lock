@@ -66,6 +66,7 @@ dependencies = [
  "env_logger",
  "gpui",
  "image",
+ "libloading",
  "log",
  "objc2",
  "objc2-core-foundation",

@@ -7,6 +7,7 @@
 //! keeps the newest picture, numbered, for whoever shows it, and passes
 //! sound (OMT's) to a [`crate::sound::Input`] when one is attached.
 
+pub mod ndi;
 pub(crate) mod omt;
 #[cfg(target_os = "windows")]
 mod spout;
@@ -46,16 +47,18 @@ pub enum Kind {
     Omt,
     Syphon,
     Spout,
+    Ndi,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Omt, Kind::Syphon, Kind::Spout];
+    pub const ALL: [Kind; 4] = [Kind::Omt, Kind::Syphon, Kind::Spout, Kind::Ndi];
 
     fn key(self) -> &'static str {
         match self {
             Kind::Omt => "omt",
             Kind::Syphon => "syphon",
             Kind::Spout => "spout",
+            Kind::Ndi => "ndi",
         }
     }
 
@@ -64,12 +67,13 @@ impl Kind {
             Kind::Omt => "OMT",
             Kind::Syphon => "Syphon",
             Kind::Spout => "Spout",
+            Kind::Ndi => "NDI®",
         }
     }
 
     /// Whether sources of this kind carry sound.
     pub fn has_sound(self) -> bool {
-        self == Kind::Omt
+        matches!(self, Kind::Omt | Kind::Ndi)
     }
 }
 
@@ -157,6 +161,8 @@ pub enum Catalog {
 
 pub struct Live {
     omt: Option<airsplice_omt::Discovery>,
+    /// NDI's runtime, or why it is not there.
+    ndi: Result<Arc<ndi::Ndi>, String>,
     #[cfg(target_os = "macos")]
     syphon: airsplice_syphon::Directory,
 }
@@ -165,8 +171,13 @@ impl Catalog {
     /// Start looking for sources.
     pub fn start() -> Catalog {
         let omt = airsplice_omt::Discovery::start().map_err(|e| log::warn!("OMT discovery: {e:#}")).ok();
+        let ndi = ndi::Ndi::load().map_err(|e| {
+            log::info!("NDI: {e:#}");
+            format!("{e:#}")
+        });
         Catalog::Live(Box::new(Live {
             omt,
+            ndi,
             #[cfg(target_os = "macos")]
             syphon: airsplice_syphon::Directory::start(),
         }))
@@ -181,6 +192,9 @@ impl Catalog {
                 if let Some(d) = &live.omt {
                     out.extend(d.sources().into_iter().map(|s| Listing { id: SourceId::new(Kind::Omt, &s.name), kind: Kind::Omt, label: s.name }));
                 }
+                if let Ok(n) = &live.ndi {
+                    out.extend(n.sources().into_iter().map(|s| Listing { id: SourceId::new(Kind::Ndi, &s), kind: Kind::Ndi, label: s }));
+                }
                 #[cfg(target_os = "macos")]
                 out.extend(live.syphon.servers().into_iter().map(|d| Listing { id: SourceId::new(Kind::Syphon, &d.label()), kind: Kind::Syphon, label: d.label() }));
                 #[cfg(target_os = "windows")]
@@ -191,6 +205,14 @@ impl Catalog {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.dedup_by(|a, b| a.id == b.id);
         out
+    }
+
+    /// Why NDI sources cannot be listed, when its runtime is not there.
+    pub fn ndi_problem(&self) -> Option<&str> {
+        match self {
+            Catalog::Live(live) => live.ndi.as_ref().err().map(String::as_str),
+            Catalog::Fixed(..) => None,
+        }
     }
 
     /// Start receiving `id`, if it is there now.
@@ -209,6 +231,7 @@ impl Catalog {
                 }
                 #[cfg(target_os = "windows")]
                 Kind::Spout => spout::open(id.name()),
+                Kind::Ndi => ndi::open(live.ndi.as_ref().ok()?, id.name()),
                 #[allow(unreachable_patterns)]
                 _ => None,
             },
@@ -225,8 +248,9 @@ mod tests {
         let id = SourceId::new(Kind::Omt, "MAC (AirSplice Player)");
         assert_eq!(id.0, "omt:MAC (AirSplice Player)");
         assert_eq!((id.kind(), id.name()), (Some(Kind::Omt), "MAC (AirSplice Player)"));
+        assert_eq!(SourceId("ndi:HOST (Show)".into()).kind(), Some(Kind::Ndi));
         assert_eq!(SourceId("syphon:OBS - Main: Out".into()).name(), "OBS - Main: Out", "colons in names are kept");
-        assert_eq!(SourceId("ndi:x".into()).kind(), None);
+        assert_eq!(SourceId("rtsp:x".into()).kind(), None);
     }
 
     #[test]

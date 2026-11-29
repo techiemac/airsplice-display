@@ -25,6 +25,7 @@ receivers are one implementation.
 | omt-video, omt-audio | One pair per OMT feed: each connection reads frames; video is decoded from VMX to BGRA there. Each reconnects once a second when it drops. |
 | syphon-client | One per Syphon feed: its message port; each new frame is copied from the server's surface. |
 | spout-receive | One per Spout feed: polls the sender's frame counter and copies new frames out. |
+| ndi-receive | One per NDI feed: asks NDI's runtime for each frame (BGRA video, float audio) and copies it out. |
 | audio callback | cpal: plays from the sound queue. |
 
 ## How a picture reaches a monitor
@@ -57,6 +58,7 @@ airsplice-lighting's; change them together.
 | `src/main.rs` | the app: menus, the controls window, quitting |
 | `src/source/mod.rs` | source ids, the catalog, feeds |
 | `src/source/omt.rs`, `syphon.rs`, `spout.rs` | a feed for each kind, on the shared crates |
+| `src/source/ndi.rs` | NDI sources, through NDI's runtime when the user has installed it |
 | `src/sound.rs` | sound out |
 | `src/session.rs` | the saved session |
 | `src/ui/station.rs` | the window's view and state |
