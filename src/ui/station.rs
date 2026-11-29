@@ -1,0 +1,394 @@
+//! The window's view and the composition root: the sources found, the
+//! feeds receiving them, which source each display shows, the output
+//! windows on those displays, and the sound.
+//!
+//! A tick on the UI thread keeps it all in line: it lists the sources
+//! again, opens a feed for each source in use (and closes the rest), turns
+//! each feed's newest picture into an image once, opens and closes output
+//! windows so every connected display with a source has one, and plays the
+//! chosen source's sound.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{App, Context, FocusHandle, KeyBinding, RenderImage, Task, Window, WindowHandle, actions};
+
+use super::output::{self, OutputView};
+use crate::session::{Session, Store};
+use crate::sound::{self, Sound};
+use crate::source::{Catalog, Feed, Kind, Listing, SourceId};
+
+actions!(airsplice_display, [ToggleOutputs, Quit, CloseMenu]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-shift-f", ToggleOutputs, None),
+        KeyBinding::new("ctrl-shift-f", ToggleOutputs, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("escape", CloseMenu, None),
+    ]);
+}
+
+/// How often the sources and displays are looked at again.
+const LIST_EVERY: Duration = Duration::from_millis(750);
+
+/// A connected display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    /// Stable across reconnects and restarts; what routes are kept by.
+    pub uuid: String,
+    pub label: String,
+    pub size: String,
+    /// The controls are on it.
+    pub here: bool,
+}
+
+/// The dropdown open, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Menu {
+    /// A display's source.
+    Route(String),
+    Sound,
+    Device,
+}
+
+/// Which output windows to open and close: one on every connected display
+/// that has a source (while outputs are on), none elsewhere.
+pub fn plan(routed: &[&str], connected: &[&str], open: &[&str], on: bool) -> (Vec<String>, Vec<String>) {
+    let want: Vec<&str> = if on { routed.iter().copied().filter(|d| connected.contains(d)).collect() } else { Vec::new() };
+    let to_open = want.iter().filter(|w| !open.contains(w)).map(|w| w.to_string()).collect();
+    let to_close = open.iter().filter(|o| !want.contains(o)).map(|o| o.to_string()).collect();
+    (to_open, to_close)
+}
+
+pub struct Station {
+    pub(crate) catalog: Catalog,
+    pub(crate) listings: Vec<Listing>,
+    pub(crate) feeds: HashMap<SourceId, Feed>,
+    /// Each source's newest picture as an image, and its number.
+    pub(crate) images: HashMap<SourceId, (u64, Arc<RenderImage>)>,
+    /// Display to source.
+    pub(crate) routes: BTreeMap<String, SourceId>,
+    pub(crate) outputs_on: bool,
+    pub(crate) outputs: Vec<(String, WindowHandle<OutputView>)>,
+    opening: Vec<String>,
+    pub(crate) sound_source: Option<SourceId>,
+    sound: Option<Sound>,
+    pub(crate) audio_device: Option<String>,
+    pub(crate) devices: Vec<sound::Device>,
+    pub(crate) sound_error: Option<String>,
+    /// Set by the app, never by tests, so tests open no audio device.
+    play_sound: bool,
+    pub(crate) menu: Option<Menu>,
+    store: Option<Store>,
+    saved: Session,
+    listed: Instant,
+    pub(crate) focus: FocusHandle,
+    _ticker: Task<()>,
+}
+
+impl Station {
+    pub fn new(catalog: Catalog, store: Option<Store>, window: &mut Window, cx: &mut Context<Self>) -> Station {
+        let session = store.as_ref().map(Store::load).unwrap_or_default();
+        let ticker = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        Station {
+            catalog,
+            listings: Vec::new(),
+            feeds: HashMap::new(),
+            images: HashMap::new(),
+            routes: session.routes.iter().map(|(d, s)| (d.clone(), SourceId(s.clone()))).collect(),
+            outputs_on: session.outputs_on,
+            outputs: Vec::new(),
+            opening: Vec::new(),
+            sound_source: session.sound.clone().map(SourceId),
+            sound: None,
+            audio_device: session.audio_device.clone(),
+            devices: Vec::new(),
+            sound_error: None,
+            play_sound: false,
+            menu: None,
+            store,
+            saved: session,
+            // Long ago, so the first tick looks at once.
+            listed: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
+            focus,
+            _ticker: ticker,
+        }
+    }
+
+    /// Play sound. Called by the app, not tests, so tests open no device.
+    pub fn enable_sound(&mut self) {
+        self.play_sound = true;
+        self.devices = sound::devices();
+    }
+
+    fn session(&self) -> Session {
+        Session {
+            routes: self.routes.iter().map(|(d, s)| (d.clone(), s.0.clone())).collect(),
+            sound: self.sound_source.as_ref().map(|s| s.0.clone()),
+            audio_device: self.audio_device.clone(),
+            outputs_on: self.outputs_on,
+        }
+    }
+
+    fn save(&mut self) {
+        let now = self.session();
+        if now == self.saved {
+            return;
+        }
+        if let Some(store) = &self.store
+            && let Err(e) = store.save(&now)
+        {
+            log::warn!("saving the session: {e}");
+        }
+        self.saved = now;
+    }
+
+    /// Connected displays, the primary first.
+    pub fn screens(&self, window: &Window, cx: &App) -> Vec<Screen> {
+        let mut displays = cx.displays();
+        let primary = cx.primary_display().map(|d| d.id());
+        displays.sort_by_key(|d| Some(d.id()) != primary);
+        let here = window.display(cx).map(|d| d.id());
+        displays
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let uuid = d.uuid().ok()?.to_string();
+                let b = d.bounds();
+                let size = format!("{}×{}", f32::from(b.size.width) as u32, f32::from(b.size.height) as u32);
+                let label = if Some(d.id()) == primary { "Main display".to_string() } else { format!("Display {}", i + 1) };
+                Some(Screen { uuid, label, size, here: Some(d.id()) == here })
+            })
+            .collect()
+    }
+
+    /// The source shown on display `uuid`.
+    pub fn route(&self, uuid: &str) -> Option<&SourceId> {
+        self.routes.get(uuid)
+    }
+
+    /// The label for a source: as listed now, else its name.
+    pub fn label(&self, id: &SourceId) -> String {
+        self.listings.iter().find(|l| l.id == *id).map_or_else(|| id.name().to_string(), |l| l.label.clone())
+    }
+
+    /// Whether a source is listed now.
+    pub fn is_listed(&self, id: &SourceId) -> bool {
+        self.listings.iter().any(|l| l.id == *id)
+    }
+
+    /// The picture display `uuid` shows now.
+    pub fn image_for(&self, uuid: &str) -> Option<Arc<RenderImage>> {
+        self.images.get(self.routes.get(uuid)?).map(|(_, i)| i.clone())
+    }
+
+    /// Show `source` on display `uuid` (or nothing). Remembered.
+    pub fn set_route(&mut self, uuid: &str, source: Option<SourceId>, cx: &mut Context<Self>) {
+        match source {
+            Some(s) => {
+                self.routes.insert(uuid.to_string(), s);
+            }
+            None => {
+                self.routes.remove(uuid);
+            }
+        }
+        self.menu = None;
+        self.listed = Instant::now().checked_sub(LIST_EVERY).unwrap_or_else(Instant::now);
+        self.save();
+        cx.notify();
+    }
+
+    /// Play `source`'s sound (or none). Remembered.
+    pub fn set_sound(&mut self, source: Option<SourceId>, cx: &mut Context<Self>) {
+        // A feed asks for sound when it opens: the old and new sources'
+        // feeds open again, with sound or without.
+        for id in [self.sound_source.clone(), source.clone()].into_iter().flatten() {
+            self.feeds.remove(&id);
+        }
+        self.sound_source = source;
+        self.menu = None;
+        self.sync_feeds();
+        self.save();
+        cx.notify();
+    }
+
+    /// Use the audio device with stable id `device` (`None`: the system
+    /// default). Remembered.
+    pub fn set_device(&mut self, device: Option<String>, cx: &mut Context<Self>) {
+        self.audio_device = device;
+        self.sound = None;
+        self.menu = None;
+        self.sync_sound();
+        self.save();
+        cx.notify();
+    }
+
+    pub fn toggle_outputs(&mut self, _: &ToggleOutputs, window: &mut Window, cx: &mut Context<Self>) {
+        self.outputs_on = !self.outputs_on;
+        self.save();
+        self.sync_outputs(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = if self.menu.as_ref() == Some(&menu) { None } else { Some(menu) };
+        if self.menu == Some(Menu::Device) && self.play_sound {
+            self.devices = sound::devices();
+        }
+        cx.notify();
+    }
+
+    pub fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// The sources in use: on a display, or playing sound.
+    fn in_use(&self) -> Vec<SourceId> {
+        let mut ids: Vec<SourceId> = self.routes.values().cloned().collect();
+        ids.extend(self.sound_source.clone());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Open a feed for each source in use that is listed; close the rest.
+    fn sync_feeds(&mut self) {
+        let want = self.in_use();
+        self.feeds.retain(|id, _| want.contains(id));
+        self.images.retain(|id, _| want.contains(id));
+        for id in want {
+            if self.feeds.contains_key(&id) || !self.is_listed(&id) {
+                continue;
+            }
+            let sound = self.sound_source.as_ref() == Some(&id);
+            if let Some(feed) = self.catalog.open(&id, sound) {
+                self.feeds.insert(id, feed);
+            }
+        }
+        self.sync_sound();
+    }
+
+    /// Keep the chosen source's sound playing on the chosen device.
+    fn sync_sound(&mut self) {
+        let Some(id) = self.sound_source.clone() else {
+            self.sound = None;
+            self.sound_error = None;
+            return;
+        };
+        if !self.play_sound || !id.kind().is_some_and(Kind::has_sound) {
+            return;
+        }
+        if self.sound.is_none() {
+            match Sound::open(self.audio_device.as_deref()) {
+                Ok(s) => {
+                    self.sound = Some(s);
+                    self.sound_error = None;
+                }
+                Err(e) => self.sound_error = Some(format!("{e:#}")),
+            }
+        }
+        if let (Some(feed), Some(sound)) = (self.feeds.get(&id), &self.sound) {
+            feed.set_sound(Some(sound.input()));
+        }
+    }
+
+    /// Open and close output windows to match the routes.
+    fn sync_outputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let screens = self.screens(window, cx);
+        let connected: Vec<&str> = screens.iter().map(|s| s.uuid.as_str()).collect();
+        let routed: Vec<&str> = self.routes.keys().map(String::as_str).collect();
+        let open: Vec<&str> = self.outputs.iter().map(|(u, _)| u.as_str()).chain(self.opening.iter().map(String::as_str)).collect();
+        let (to_open, to_close) = plan(&routed, &connected, &open, self.outputs_on);
+        for uuid in to_close {
+            if let Some(at) = self.outputs.iter().position(|(u, _)| *u == uuid) {
+                let (_, handle) = self.outputs.remove(at);
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        let main = window.window_handle();
+        let me = cx.entity();
+        for uuid in to_open {
+            let Some(display) = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid)).map(|d| d.id()) else { continue };
+            self.opening.push(uuid.clone());
+            let (me, uuid2) = (me.clone(), uuid.clone());
+            // Opened once this update is done: a window cannot open while
+            // another is being updated.
+            cx.defer(move |cx| {
+                let opened = output::open(display, uuid2.clone(), &me, main, cx);
+                me.update(cx, |this, cx| {
+                    this.opening.retain(|u| *u != uuid2);
+                    match opened {
+                        Ok(handle) => this.outputs.push((uuid2, handle)),
+                        Err(e) => log::warn!("output window: {e:#}"),
+                    }
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    /// Turn each feed's newest picture into an image, once. Whether any
+    /// changed.
+    fn take_pictures(&mut self, window: &mut Window) -> bool {
+        let mut changed = false;
+        for (id, feed) in &self.feeds {
+            let Some(frame) = feed.latest() else { continue };
+            if self.images.get(id).is_some_and(|(seq, _)| *seq == frame.seq) {
+                continue;
+            }
+            let Some(buffer) = image::RgbaImage::from_raw(frame.width, frame.height, (*frame.bgra).clone()) else { continue };
+            // GPUI treats the buffer as BGRA, whatever the type's name.
+            let img = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+            if let Some((_, old)) = self.images.insert(id.clone(), (frame.seq, img)) {
+                let _ = window.drop_image(old);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.listed.elapsed() >= LIST_EVERY {
+            self.listed = Instant::now();
+            let listings = self.catalog.list();
+            if listings != self.listings {
+                self.listings = listings;
+                changed = true;
+            }
+            self.sync_feeds();
+            self.sync_outputs(window, cx);
+        }
+        changed |= self.take_pictures(window);
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_windows_follow_the_routes_and_the_switch() {
+        let (open, close) = plan(&["a", "b"], &["a", "c"], &["c"], true);
+        assert_eq!(open, vec!["a".to_string()], "b is not connected");
+        assert_eq!(close, vec!["c".to_string()], "c shows nothing");
+        let (open, close) = plan(&["a"], &["a"], &["a"], false);
+        assert!(open.is_empty());
+        assert_eq!(close, vec!["a".to_string()], "off closes them all");
+    }
+}
